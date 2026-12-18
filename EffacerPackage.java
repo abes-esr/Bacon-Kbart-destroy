@@ -48,6 +48,15 @@ public class EffacerPackage {
             "DELETE FROM ligne_kbart WHERE provider_package_idt_provider = ? AND provider_package_package = ?";
     private static final String SQL_DEL_BOUQUETS_PACKAGE =
             "DELETE FROM provider_package WHERE provider_idt_provider = ? AND package = ?";
+    // Lignes rattachées par ID_PROVIDER_PACKAGE à un bouquet, mais dont le triplet désigne un autre
+    // bouquet (laissées par l'ancien renommage). La cascade de la FK les supprimerait avec ce bouquet.
+    private static final String SQL_LIGNES_MAL_RATTACHEES =
+            "SELECT l.provider_package_package, COUNT(*) FROM ligne_kbart l "
+            + "JOIN provider_package p ON p.id_provider_package = l.id_provider_package "
+            + "WHERE p.provider_idt_provider = ? AND p.package = ? %s"
+            + "AND (l.provider_package_package <> p.package OR l.provider_package_date_p <> p.date_p "
+            + "OR l.provider_package_idt_provider <> p.provider_idt_provider) "
+            + "GROUP BY l.provider_package_package";
     private static final String SQL_ARCHIVE =
             "INSERT INTO provider_package_deleted (package, provider) VALUES (?, ?)";
 
@@ -257,6 +266,7 @@ public class EffacerPackage {
 
     /** Une date d'un bouquet : ses lignes KBART puis la ligne PROVIDER_PACKAGE. */
     private void supprimerDate(Connection conn, Bouquet b) throws SQLException {
+        verifierRattachement(conn, b, true);
         int lignes = executer(conn, SQL_DEL_LIGNES_DATE, b.providerId, b.pkg, b.date);
         int dates = executer(conn, SQL_DEL_BOUQUET_DATE, b.providerId, b.pkg, b.date);
         verifierUneLigne(dates, b);
@@ -267,6 +277,7 @@ public class EffacerPackage {
 
     /** Tout un package : ses lignes KBART, toutes ses dates, puis archivage dans PROVIDER_PACKAGE_DELETED. */
     private void supprimerPackage(Connection conn, Bouquet b) throws SQLException {
+        verifierRattachement(conn, b, false);
         int lignes = executer(conn, SQL_DEL_LIGNES_PACKAGE, b.providerId, b.pkg);
         int dates = executer(conn, SQL_DEL_BOUQUETS_PACKAGE, b.providerId, b.pkg);
         executer(conn, SQL_ARCHIVE, b.pkg, b.provider);
@@ -274,6 +285,39 @@ public class EffacerPackage {
                 + dates + " date(s) de package supprimées, package archivé.");
         LOG.info("Suppression package {} {} (provider id {}) sur {} : {} lignes KBART, {} provider_package, archivé",
                 b.provider, b.pkg, b.providerId, dbUrl, lignes, dates);
+    }
+
+    /**
+     * Refuse la suppression si des lignes d'un autre bouquet pointent sur celui-ci par
+     * ID_PROVIDER_PACKAGE : la cascade de la FK les effacerait sans qu'on l'ait demandé.
+     * Utilise l'index de LIGNE_KBART sur ID_PROVIDER_PACKAGE.
+     */
+    private void verifierRattachement(Connection conn, Bouquet b, boolean uneDate) throws SQLException {
+        String sql = String.format(SQL_LIGNES_MAL_RATTACHEES, uneDate ? "AND p.date_p = CAST(? AS DATE) " : "");
+        StringBuilder detail = new StringBuilder();
+        long total = 0;
+        try (PreparedStatement st = conn.prepareStatement(sql)) {
+            st.setInt(1, b.providerId);
+            st.setString(2, b.pkg);
+            if (uneDate) {
+                st.setTimestamp(3, b.date);
+            }
+            try (ResultSet rs = st.executeQuery()) {
+                while (rs.next()) {
+                    total += rs.getLong(2);
+                    detail.append(detail.length() > 0 ? ", " : "").append(rs.getString(1))
+                          .append(" (").append(rs.getLong(2)).append(")");
+                }
+            }
+        }
+        if (total > 0) {
+            LOG.warn("Suppression refusée pour {} sur {} : {} ligne(s) KBART d'autres bouquets rattachées par ID_PROVIDER_PACKAGE : {}",
+                    uneDate ? b : b.provider + " " + b.pkg, dbUrl, total, detail);
+            throw new IllegalStateException(total + " ligne(s) KBART d'un autre bouquet ([" + detail
+                    + "]) pointent sur " + (uneDate ? b : b.provider + " " + b.pkg)
+                    + " par ID_PROVIDER_PACKAGE et seraient effacées par la cascade. "
+                    + "Corriger leur ID_PROVIDER_PACKAGE avant de supprimer");
+        }
     }
 
     private void modifyPackage(List<Bouquet> bouquets) throws SQLException {
