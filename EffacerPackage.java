@@ -1,355 +1,383 @@
-
-import java.sql.*;
-import java.util.*;
-import java.text.SimpleDateFormat;
-import java.io.File;
 import java.io.FileInputStream;
 import java.io.IOException;
-import java.util.AbstractMap.SimpleEntry;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.PreparedStatement;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
+import java.text.SimpleDateFormat;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
 import java.util.Properties;
+import java.util.Scanner;
 
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Logger;
 
+/**
+ * Supprime ou renomme des bouquets (packages) KBART dans la base Bacon.
+ *
+ * Un bouquet est identifié par (fournisseur, nom du package, date) dans PROVIDER_PACKAGE ;
+ * ses lignes, dans LIGNE_KBART, le désignent par les trois mêmes valeurs.
+ * Chaque action touche les deux tables dans une seule transaction : soit tout est fait,
+ * soit rien, ce qui évite les lignes sans bouquet et les bouquets sans lignes (SOA-388).
+ */
 public class EffacerPackage {
+
+    private static final Logger LOG = LogManager.getLogger(EffacerPackage.class);
     private static final String CONFIG_FILE = "config.properties";
+
+    // Lignes d'une date de bouquet, et le bouquet lui-même
+    private static final String SQL_DEL_LIGNES_DATE =
+            "DELETE FROM ligne_kbart WHERE provider_package_idt_provider = ? "
+            + "AND provider_package_package = ? AND provider_package_date_p = ?";
+    private static final String SQL_DEL_BOUQUET_DATE =
+            "DELETE FROM provider_package WHERE provider_idt_provider = ? AND package = ? AND date_p = ?";
+    // Toutes les dates d'un package (y compris les lignes déjà orphelines de ce package)
+    private static final String SQL_DEL_LIGNES_PACKAGE =
+            "DELETE FROM ligne_kbart WHERE provider_package_idt_provider = ? AND provider_package_package = ?";
+    private static final String SQL_DEL_BOUQUETS_PACKAGE =
+            "DELETE FROM provider_package WHERE provider_idt_provider = ? AND package = ?";
+    private static final String SQL_ARCHIVE =
+            "INSERT INTO provider_package_deleted (package, provider) VALUES (?, ?)";
+
+    private final Scanner clavier = new Scanner(System.in);
     private String dbUrl;
     private String dbUser;
     private String dbPassword;
 
+    /** Une ligne de PROVIDER_PACKAGE (une date d'un bouquet). */
+    static final class Bouquet {
+        final int providerId;
+        final String provider;
+        final String pkg;
+        final Timestamp date;
+
+        Bouquet(int providerId, String provider, String pkg, Timestamp date) {
+            this.providerId = providerId;
+            this.provider = provider;
+            this.pkg = pkg;
+            this.date = date;
+        }
+
+        String dateTexte() {
+            return new SimpleDateFormat("yyyy-MM-dd").format(date);
+        }
+
+        @Override
+        public String toString() {
+            return provider + " " + pkg + " " + dateTexte();
+        }
+    }
+
     public static void main(String[] args) {
-        EffacerPackage app = new EffacerPackage();
-        app.run();
+        new EffacerPackage().run();
     }
 
     private void run() {
         try {
             loadDatabaseConfig();
-            String input = getUserInput("Entrez une valeur (exemple : GALLICA_GLOBAL_ALLJOURNALS ou GALLICA_GLOBAL_ALL%): ");
-            String[] parts = validateAndParseInput(input);
-            
-            List<SimpleEntry<Integer, String>> results = fetchPackages(parts);
-            if (results.isEmpty()) {
+            String input = getUserInput(
+                    "Entrez une valeur (exemple : GALLICA_GLOBAL_ALLJOURNALS ou GALLICA_GLOBAL_ALL%) : ");
+            String[] parts = parseInput(input);
+            String provider = parts[0];
+            String motif = parts[1];
+
+            List<Bouquet> bouquets = fetchPackages(provider, motif);
+            if (bouquets.isEmpty()) {
                 System.out.println("La requête ne renvoie aucun résultat.");
                 return;
             }
-            
-            displayResults(results);
-            handleUserAction(results, parts);
+            displayResults(bouquets);
+            handleUserAction(bouquets);
+        } catch (IllegalArgumentException e) {
+            System.out.println("Erreur : " + e.getMessage());
         } catch (Exception e) {
             System.out.println("Erreur : " + e.getMessage());
-            e.printStackTrace();
+            LOG.error("Erreur inattendue", e);
         }
     }
 
-    private void loadDatabaseConfig() throws Exception {
+    private void loadDatabaseConfig() throws IOException {
         Properties prop = new Properties();
-        try (FileInputStream f = new FileInputStream(new File(CONFIG_FILE))) {
+        try (FileInputStream f = new FileInputStream(CONFIG_FILE)) {
             prop.load(f);
-            dbUrl = prop.getProperty("DB_URL");
-            dbUser = prop.getProperty("DB_USER");
-            dbPassword = prop.getProperty("DB_PASSWORD");
-            System.out.println("Connexion TLS : " + dbUrl);
         }
+        dbUrl = prop.getProperty("DB_URL");
+        dbUser = prop.getProperty("DB_USER");
+        dbPassword = prop.getProperty("DB_PASSWORD");
+        if (dbUrl == null || dbUser == null || dbPassword == null) {
+            throw new IllegalArgumentException("DB_URL, DB_USER et DB_PASSWORD sont obligatoires dans " + CONFIG_FILE);
+        }
+        // Affiché pour savoir sur quelle base (test ou prod) on va écrire
+        System.out.println("Base : " + dbUrl);
     }
 
-    private String[] validateAndParseInput(String input) throws IllegalArgumentException {
-        String[] parts = input.split("_");
-        if (parts.length < 3) {
-            throw new IllegalArgumentException("Information insuffisante. Minimum 3 éléments requis.");
-        }
-        return parts;
+    private Connection connect() throws SQLException {
+        return DriverManager.getConnection(dbUrl, dbUser, dbPassword);
     }
 
-    private List<SimpleEntry<Integer, String>> fetchPackages(String[] parts) throws SQLException {
-        String provider = parts[0];
-        String packagePattern = parts[1] + "_" + parts[2];
-        
-        String sql = "SELECT provider, package, idt_provider, date_p FROM provider, provider_package " +
-                     "WHERE idt_provider = provider_idt_provider AND provider = ? AND package LIKE ?";
-        
-        List<SimpleEntry<Integer, String>> results = new ArrayList<>();
-        
-        try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword);
-             PreparedStatement pstmt = conn.prepareStatement(sql)) {
-            
-            pstmt.setString(1, provider);
-            pstmt.setString(2, packagePattern);
-            
-            try (ResultSet rs = pstmt.executeQuery()) {
-                int index = 1;
+    /**
+     * "GALLICA_GLOBAL_ALLJOURNALS" -> fournisseur "GALLICA", package "GLOBAL_ALLJOURNALS".
+     * Tout ce qui suit le premier "_" est le package, quel que soit son nombre de "_".
+     */
+    static String[] parseInput(String input) {
+        int i = input.indexOf('_');
+        if (i <= 0 || i == input.length() - 1) {
+            throw new IllegalArgumentException(
+                    "Format attendu : FOURNISSEUR_PACKAGE (exemple : GALLICA_GLOBAL_ALLJOURNALS).");
+        }
+        return new String[] {input.substring(0, i), input.substring(i + 1)};
+    }
+
+    /** Motif pour LIKE ... ESCAPE '\' : seul % est un joker, "_" garde son sens littéral. */
+    static String motifLike(String motif) {
+        return motif.replace("\\", "\\\\").replace("_", "\\_");
+    }
+
+    private List<Bouquet> fetchPackages(String provider, String motif) throws SQLException {
+        boolean joker = motif.contains("%");
+        String sql = "SELECT p.provider, p.idt_provider, pp.package, pp.date_p "
+                + "FROM provider p JOIN provider_package pp ON p.idt_provider = pp.provider_idt_provider "
+                + "WHERE p.provider = ? AND "
+                + (joker ? "pp.package LIKE ? ESCAPE '\\'" : "pp.package = ?")
+                + " ORDER BY pp.package, pp.date_p";
+
+        List<Bouquet> bouquets = new ArrayList<>();
+        try (Connection conn = connect(); PreparedStatement st = conn.prepareStatement(sql)) {
+            st.setString(1, provider);
+            st.setString(2, joker ? motifLike(motif) : motif);
+            try (ResultSet rs = st.executeQuery()) {
                 while (rs.next()) {
-                    String date = rs.getString("date_p").split(" ")[0];
-                    String providerName = rs.getString("provider");
-                    int providerId = rs.getInt("idt_provider");
-                    String packageName = rs.getString("package");
-                    
-                    System.out.println("Package " + index + " : " + providerName + " " + packageName + " " + date);
-                    results.add(new SimpleEntry<>(index, 
-                        providerName + " " + providerId + " " + packageName + " " + date));
-                    index++;
+                    bouquets.add(new Bouquet(rs.getInt("idt_provider"), rs.getString("provider"),
+                            rs.getString("package"), rs.getTimestamp("date_p")));
                 }
             }
         }
-        
-        return results;
+        return bouquets;
     }
 
-    private void displayResults(List<SimpleEntry<Integer, String>> results) {
+    private void displayResults(List<Bouquet> bouquets) {
         System.out.println("\n=== Résultats trouvés ===");
-        for (SimpleEntry<Integer, String> entry : results) {
-            System.out.println(entry.getKey() + " : " + entry.getValue());
+        for (int i = 0; i < bouquets.size(); i++) {
+            System.out.println((i + 1) + " : " + bouquets.get(i));
         }
     }
 
-    private void handleUserAction(List<SimpleEntry<Integer, String>> results, String[] parts) {
-        String action = getUserInput("\nEntrez une action (0->aucune, T->toutes, M->modification, ou numéro) : ");
-        
-        switch (action.toUpperCase()) {
+    private void handleUserAction(List<Bouquet> bouquets) throws SQLException {
+        String action = getUserInput(
+                "\nEntrez une action (0 -> aucune, T -> toutes, M -> modification, ou numéro) : ").toUpperCase();
+        switch (action) {
+            case "":
             case "0":
                 System.out.println("Aucune action effectuée.");
                 break;
             case "T":
-                deleteAll(results, parts);
+                deleteAll(bouquets);
                 break;
             case "M":
-                modifyPackage(results, parts);
+                modifyPackage(bouquets);
                 break;
             default:
-                deleteSingle(results, parts, action);
+                deleteSingle(bouquets, action);
         }
     }
 
-    private void deleteAll(List<SimpleEntry<Integer, String>> results, String[] parts) {
-        String packagePattern = parts[1] + "_" + parts[2];
-        String provider = parts[0];
-        
-        if (!confirmAction("Êtes-vous sûr de vouloir supprimer " + results.size() + " lignes ?")) {
+    /** Packages distincts (fournisseur + nom) présents dans la liste, dans l'ordre d'affichage. */
+    private static Map<String, Bouquet> packagesDistincts(List<Bouquet> bouquets) {
+        Map<String, Bouquet> m = new LinkedHashMap<>();
+        for (Bouquet b : bouquets) {
+            m.putIfAbsent(b.providerId + "\u0000" + b.pkg, b);
+        }
+        return m;
+    }
+
+    private void deleteAll(List<Bouquet> bouquets) throws SQLException {
+        Map<String, Bouquet> packages = packagesDistincts(bouquets);
+        if (!confirmAction("Êtes-vous sûr de vouloir supprimer " + packages.size() + " package(s) ("
+                + bouquets.size() + " date(s)) et toutes leurs lignes KBART ?")) {
             return;
         }
-        
-        try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
-            int providerId = getProviderIdFromResults(results);
-            
-            String sqlDeletePP = "DELETE FROM provider_package WHERE package LIKE ? AND provider_idt_provider = ?";
-            String sqlDeleteLK = "DELETE FROM ligne_kbart WHERE provider_package_package LIKE ? AND provider_package_idt_provider = ?";
-            String sqlInsert = "INSERT INTO provider_package_deleted (PACKAGE, PROVIDER) VALUES (?, ?)";
-            
-            try (PreparedStatement deleteStmtPP = conn.prepareStatement(sqlDeletePP);
-                 PreparedStatement deleteStmtLK = conn.prepareStatement(sqlDeleteLK);
-                 PreparedStatement insertStmt = conn.prepareStatement(sqlInsert)) {
-                
-                deleteStmtPP.setString(1, packagePattern);
-                deleteStmtPP.setInt(2, providerId);
-                
-                deleteStmtLK.setString(1, packagePattern);
-                deleteStmtLK.setInt(2, providerId);
-                
-                insertStmt.setString(1, packagePattern);
-                insertStmt.setString(2, provider);
-                
-                int rowsDeleted = deleteStmtPP.executeUpdate();
-                deleteStmtLK.executeUpdate();
-                insertStmt.executeUpdate();
-                
-                System.out.println("✓ " + rowsDeleted + " lignes supprimées et archivées.");
-            }
-        } catch (SQLException e) {
-            System.out.println("Erreur lors de la suppression : " + e.getMessage());
+        try (Connection conn = connect()) {
+            enTransaction(conn, () -> {
+                for (Bouquet b : packages.values()) {
+                    supprimerPackage(conn, b);
+                }
+            });
         }
     }
 
-
-
-private void deleteSingle(List<SimpleEntry<Integer, String>> results, String[] parts, String actionStr) {
-    try {
-        int index = Integer.parseInt(actionStr);
-        if (index < 1 || index > results.size()) {
+    private void deleteSingle(List<Bouquet> bouquets, String actionStr) throws SQLException {
+        int index;
+        try {
+            index = Integer.parseInt(actionStr);
+        } catch (NumberFormatException e) {
+            System.out.println("Action inconnue : " + actionStr);
+            return;
+        }
+        if (index < 1 || index > bouquets.size()) {
             System.out.println("Numéro invalide.");
             return;
         }
-        
-        SimpleEntry<Integer, String> entry = results.get(index - 1);
-        String[] data = entry.getValue().split(" ");
-        String packageName = data[2];
-        String date = data[3];
-        int providerId = Integer.parseInt(data[1]);
-        
-        // Vérifier si c'est le dernier package (providerId + packageName n'apparaît qu'une fois)
-        if (isLastPackage(results, providerId, packageName)) {
-            System.out.println("C'est le dernier package. Appel de deleteAll...");
-            deleteAllForPackage(providerId, packageName, parts[0]);
-            return;
-        }
-        
-        if (!confirmAction("Supprimer la ligne du " + date + " ?")) {
-            return;
-        }
-        
-        String sql = "DELETE FROM provider_package WHERE package = ? AND date_p = ? AND provider_idt_provider = ?";
-        
-        try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword);
-             PreparedStatement stmt = conn.prepareStatement(sql)) {
-            
-            stmt.setString(1, packageName);
-            stmt.setDate(2, java.sql.Date.valueOf(date));
-            stmt.setInt(3, providerId);
-            
-            int rowsDeleted = stmt.executeUpdate();
-            System.out.println("✓ " + rowsDeleted + " ligne(s) supprimée(s).");
-        }
-    } catch (NumberFormatException e) {
-        System.out.println("Veuillez entrer un numéro valide.");
-    } catch (SQLException e) {
-        System.out.println("Erreur SQL : " + e.getMessage());
-    }
-}
+        Bouquet cible = bouquets.get(index - 1);
 
-private boolean isLastPackage(List<SimpleEntry<Integer, String>> results, int providerId, String packageName) {
-    int count = 0;
-    for (SimpleEntry<Integer, String> entry : results) {
-        String[] data = entry.getValue().split(" ");
-        int id = Integer.parseInt(data[1]);
-        String pkg = data[2];
-        
-        if (id == providerId && pkg.equals(packageName)) {
-            count++;
-        }
-    }
-    return count == 1;
-}
-
-private void deleteAllForPackage(int providerId, String packageName, String provider) {
-    if (!confirmAction("C'est le dernier package. Êtes-vous sûr de vouloir le supprimer complètement ?")) {
-        return;
-    }
-    
-    try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
-        String sqlDeletePP = "DELETE FROM provider_package WHERE package = ? AND provider_idt_provider = ?";
-        String sqlDeleteLK = "DELETE FROM ligne_kbart WHERE provider_package_package = ? AND provider_package_idt_provider = ?";
-        String sqlInsert = "INSERT INTO provider_package_deleted (PACKAGE, PROVIDER) VALUES (?, ?)";
-        
-        try (PreparedStatement deleteStmtPP = conn.prepareStatement(sqlDeletePP);
-             PreparedStatement deleteStmtLK = conn.prepareStatement(sqlDeleteLK);
-             PreparedStatement insertStmt = conn.prepareStatement(sqlInsert)) {
-            
-            deleteStmtPP.setString(1, packageName);
-            deleteStmtPP.setInt(2, providerId);
-            
-            deleteStmtLK.setString(1, packageName);
-            deleteStmtLK.setInt(2, providerId);
-            
-            insertStmt.setString(1, packageName);
-            insertStmt.setString(2, provider);
-            
-            int rowsDeleted = deleteStmtPP.executeUpdate();
-            deleteStmtLK.executeUpdate();
-            insertStmt.executeUpdate();
-            
-            System.out.println("✓ " + rowsDeleted + " lignes supprimées et archivées.");
-        }
-    } catch (SQLException e) {
-        System.out.println("Erreur lors de la suppression : " + e.getMessage());
-    }
-}
-
-private void modifyPackage(List<SimpleEntry<Integer, String>> results, String[] parts) {
-    // Vérifier qu'il n'y a qu'un seul package unique
-    Set<String> uniquePackages = new HashSet<>();
-    for (SimpleEntry<Integer, String> entry : results) {
-        String[] data = entry.getValue().split(" ");
-        String packageName = data[2];
-        uniquePackages.add(packageName);
-    }
-
-    if (uniquePackages.size() > 1) {
-        System.out.println("Erreur : Il y a plusieurs packages différents. Vous ne pouvez modifier qu'un seul package à la fois.");
-        return;
-    }
-
-    String oldPackage = parts[1] + "_" + parts[2];
-    String newPackage = getUserInput("Entrez le nouveau nom du package : ");
-    int providerId = getProviderIdFromResults(results);
-
-    try (Connection conn = DriverManager.getConnection(dbUrl, dbUser, dbPassword)) {
-        if (packageExists(conn, newPackage, providerId)) {
-            System.out.println("Le package '" + newPackage + "' existe déjà.");
-            updateExistingPackage(conn, oldPackage, newPackage, providerId);
-        } else {
-            System.out.println("Le package n'existe pas, création en cours...");
-            insertNewPackage(conn, oldPackage, newPackage, providerId);
+        int nbDates = 0;
+        for (Bouquet b : bouquets) {
+            if (b.providerId == cible.providerId && b.pkg.equals(cible.pkg)) {
+                nbDates++;
+            }
         }
 
-        updateLigneKbart(conn, oldPackage, newPackage, providerId);
-        System.out.println("✓ Package renommé de '" + oldPackage + "' à '" + newPackage + "'.");
-    } catch (SQLException e) {
-        System.out.println("Erreur lors de la modification : " + e.getMessage());
-    }
-}
-
-    private boolean packageExists(Connection conn, String packageName, int providerId) throws SQLException {
-        String sql = "SELECT COUNT(*) FROM PROVIDER_PACKAGE WHERE PACKAGE = ? AND PROVIDER_IDT_PROVIDER = ?";
-        try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-            stmt.setString(1, packageName);
-            stmt.setInt(2, providerId);
-            try (ResultSet rs = stmt.executeQuery()) {
-                return rs.next() && rs.getInt(1) > 0;
+        try (Connection conn = connect()) {
+            if (nbDates == 1) {
+                if (!confirmAction("C'est la seule date du package " + cible.pkg
+                        + ". Le supprimer complètement, avec toutes ses lignes KBART ?")) {
+                    return;
+                }
+                enTransaction(conn, () -> supprimerPackage(conn, cible));
+            } else {
+                if (!confirmAction("Supprimer le package " + cible.pkg + " du " + cible.dateTexte()
+                        + " et ses lignes KBART ?")) {
+                    return;
+                }
+                enTransaction(conn, () -> supprimerDate(conn, cible));
             }
         }
     }
 
-    private void insertNewPackage(Connection conn, String oldPackage, String newPackage, int providerId) throws SQLException {
-        String sql = "INSERT INTO PROVIDER_PACKAGE (PACKAGE, DATE_P, LABEL_ABES, PROVIDER_IDT_PROVIDER) " +
-                     "SELECT ?, DATE_P, LABEL_ABES, PROVIDER_IDT_PROVIDER FROM PROVIDER_PACKAGE " +
-                     "WHERE PROVIDER_IDT_PROVIDER = ? AND PACKAGE = ?";
-        
-        try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-            stmt.setString(1, newPackage);
-            stmt.setInt(2, providerId);
-            stmt.setString(3, oldPackage);
-            stmt.executeUpdate();
+    /** Une date d'un bouquet : ses lignes KBART puis la ligne PROVIDER_PACKAGE. */
+    private void supprimerDate(Connection conn, Bouquet b) throws SQLException {
+        int lignes = executer(conn, SQL_DEL_LIGNES_DATE, b.providerId, b.pkg, b.date);
+        int dates = executer(conn, SQL_DEL_BOUQUET_DATE, b.providerId, b.pkg, b.date);
+        verifierUneLigne(dates, b);
+        System.out.println("✓ " + b + " : " + lignes + " ligne(s) KBART et " + dates + " date de package supprimées.");
+        LOG.info("Suppression date {} (provider id {}) sur {} : {} lignes KBART, {} provider_package",
+                b, b.providerId, dbUrl, lignes, dates);
+    }
+
+    /** Tout un package : ses lignes KBART, toutes ses dates, puis archivage dans PROVIDER_PACKAGE_DELETED. */
+    private void supprimerPackage(Connection conn, Bouquet b) throws SQLException {
+        int lignes = executer(conn, SQL_DEL_LIGNES_PACKAGE, b.providerId, b.pkg);
+        int dates = executer(conn, SQL_DEL_BOUQUETS_PACKAGE, b.providerId, b.pkg);
+        executer(conn, SQL_ARCHIVE, b.pkg, b.provider);
+        System.out.println("✓ " + b.provider + " " + b.pkg + " : " + lignes + " ligne(s) KBART et "
+                + dates + " date(s) de package supprimées, package archivé.");
+        LOG.info("Suppression package {} {} (provider id {}) sur {} : {} lignes KBART, {} provider_package, archivé",
+                b.provider, b.pkg, b.providerId, dbUrl, lignes, dates);
+    }
+
+    private void modifyPackage(List<Bouquet> bouquets) throws SQLException {
+        Map<String, Bouquet> packages = packagesDistincts(bouquets);
+        if (packages.size() > 1) {
+            System.out.println("Erreur : il y a plusieurs packages différents. "
+                    + "Vous ne pouvez modifier qu'un seul package à la fois.");
+            return;
+        }
+        Bouquet b = bouquets.get(0);
+        String ancien = b.pkg; // le vrai nom, même si l'utilisateur a saisi un motif avec %
+        String nouveau = getUserInput("Entrez le nouveau nom du package : ");
+        if (nouveau.isEmpty() || nouveau.equals(ancien) || nouveau.contains("%")) {
+            System.out.println("Nom invalide, aucune modification.");
+            return;
+        }
+        if (!confirmAction("Renommer " + b.provider + " " + ancien + " en " + nouveau + " ("
+                + bouquets.size() + " date(s) et leurs lignes KBART) ?")) {
+            return;
+        }
+
+        try (Connection conn = connect()) {
+            enTransaction(conn, () -> {
+                // Le nouveau nom ne doit pas exister à une même date : on créerait un doublon
+                String sqlConflit = "SELECT COUNT(*) FROM provider_package n WHERE n.provider_idt_provider = ? "
+                        + "AND n.package = ? AND n.date_p IN (SELECT o.date_p FROM provider_package o "
+                        + "WHERE o.provider_idt_provider = ? AND o.package = ?)";
+                try (PreparedStatement st = conn.prepareStatement(sqlConflit)) {
+                    st.setInt(1, b.providerId);
+                    st.setString(2, nouveau);
+                    st.setInt(3, b.providerId);
+                    st.setString(4, ancien);
+                    try (ResultSet rs = st.executeQuery()) {
+                        rs.next();
+                        if (rs.getInt(1) > 0) {
+                            throw new IllegalStateException("le package " + nouveau
+                                    + " existe déjà à une même date : renommage impossible");
+                        }
+                    }
+                }
+                // Renommage sur place : les identifiants (ID_PROVIDER_PACKAGE) ne changent pas
+                int dates = executer(conn,
+                        "UPDATE provider_package SET package = ? WHERE provider_idt_provider = ? AND package = ?",
+                        nouveau, b.providerId, ancien);
+                int lignes = executer(conn,
+                        "UPDATE ligne_kbart SET provider_package_package = ? "
+                        + "WHERE provider_package_idt_provider = ? AND provider_package_package = ?",
+                        nouveau, b.providerId, ancien);
+                System.out.println("✓ Package renommé de '" + ancien + "' en '" + nouveau + "' : "
+                        + dates + " date(s), " + lignes + " ligne(s) KBART.");
+                LOG.info("Renommage {} {} -> {} (provider id {}) sur {} : {} provider_package, {} lignes KBART",
+                        b.provider, ancien, nouveau, b.providerId, dbUrl, dates, lignes);
+            });
         }
     }
 
-    private void updateExistingPackage(Connection conn, String oldPackage, String newPackage, int providerId) throws SQLException {
-        String sql = "UPDATE PROVIDER_PACKAGE SET PACKAGE = ? " +
-                     "WHERE PROVIDER_IDT_PROVIDER = ? AND PACKAGE = ?";
-        
-        try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-            stmt.setString(1, newPackage);
-            stmt.setInt(2, providerId);
-            stmt.setString(3, oldPackage);
-            stmt.executeUpdate();
+    @FunctionalInterface
+    private interface Travail {
+        void executer() throws SQLException;
+    }
+
+    /** Exécute le travail en une transaction : validé en entier, ou annulé en entier. */
+    private void enTransaction(Connection conn, Travail travail) throws SQLException {
+        conn.setAutoCommit(false);
+        try {
+            travail.executer();
+            conn.commit();
+        } catch (SQLException | RuntimeException e) {
+            conn.rollback();
+            System.out.println("Erreur : " + e.getMessage() + " -> rien n'a été modifié.");
+            LOG.error("Annulation (rollback) sur {}", dbUrl, e);
         }
     }
 
-    private void updateLigneKbart(Connection conn, String oldPackage, String newPackage, int providerId) throws SQLException {
-        String sql = "UPDATE ligne_kbart SET provider_package_package = ? " +
-                     "WHERE provider_package_idt_provider = ? AND provider_package_package = ?";
-        
-        try (PreparedStatement stmt = conn.prepareStatement(sql)) {
-            stmt.setString(1, newPackage);
-            stmt.setInt(2, providerId);
-            stmt.setString(3, oldPackage);
-            stmt.executeUpdate();
+    private static void verifierUneLigne(int n, Bouquet b) {
+        if (n != 1) {
+            throw new IllegalStateException(n + " ligne(s) PROVIDER_PACKAGE trouvée(s) pour " + b + " au lieu de 1");
         }
     }
 
-    private int getProviderIdFromResults(List<SimpleEntry<Integer, String>> results) {
-        if (!results.isEmpty()) {
-            String[] data = results.get(0).getValue().split(" ");
-            return Integer.parseInt(data[1]);
+    private static int executer(Connection conn, String sql, Object... params) throws SQLException {
+        try (PreparedStatement st = conn.prepareStatement(sql)) {
+            for (int i = 0; i < params.length; i++) {
+                Object p = params[i];
+                if (p instanceof Integer) {
+                    st.setInt(i + 1, (Integer) p);
+                } else if (p instanceof Timestamp) {
+                    st.setTimestamp(i + 1, (Timestamp) p);
+                } else {
+                    st.setString(i + 1, (String) p);
+                }
+            }
+            return st.executeUpdate();
         }
-        return 0;
     }
 
     private String getUserInput(String prompt) {
-        Scanner sc = new Scanner(System.in);
         System.out.print(prompt);
-        return sc.nextLine().trim();
+        try {
+            return clavier.nextLine().trim();
+        } catch (NoSuchElementException e) {
+            return ""; // fin de l'entrée (Ctrl+D) : équivaut à ne rien répondre
+        }
     }
 
     private boolean confirmAction(String message) {
-        String response = getUserInput(message + " (oui/non) : ");
-        return response.equalsIgnoreCase("oui");
+        boolean oui = getUserInput(message + " (oui/non) : ").equalsIgnoreCase("oui");
+        if (!oui) {
+            System.out.println("Annulé.");
+        }
+        return oui;
     }
 }
-
