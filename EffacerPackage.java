@@ -25,6 +25,12 @@ import org.apache.logging.log4j.Logger;
  * ses lignes, dans LIGNE_KBART, le désignent par les trois mêmes valeurs.
  * Chaque action touche les deux tables dans une seule transaction : soit tout est fait,
  * soit rien, ce qui évite les lignes sans bouquet et les bouquets sans lignes (SOA-388).
+ *
+ * Schéma (base de test, 18/12/2026) : LIGNE_KBART.ID_PROVIDER_PACKAGE est une FK vers
+ * PROVIDER_PACKAGE avec ON DELETE CASCADE, mais elle peut être NULL : on supprime donc aussi
+ * explicitement les lignes par le triplet (package, date, fournisseur), unique dans PROVIDER_PACKAGE.
+ * Les dates sont passées avec CAST(? AS DATE) pour que la colonne DATE ne soit pas convertie
+ * (sinon Oracle n'utilise plus l'index de LIGNE_KBART, qui a plus de 350 millions de lignes).
  */
 public class EffacerPackage {
 
@@ -34,9 +40,9 @@ public class EffacerPackage {
     // Lignes d'une date de bouquet, et le bouquet lui-même
     private static final String SQL_DEL_LIGNES_DATE =
             "DELETE FROM ligne_kbart WHERE provider_package_idt_provider = ? "
-            + "AND provider_package_package = ? AND provider_package_date_p = ?";
+            + "AND provider_package_package = ? AND provider_package_date_p = CAST(? AS DATE)";
     private static final String SQL_DEL_BOUQUET_DATE =
-            "DELETE FROM provider_package WHERE provider_idt_provider = ? AND package = ? AND date_p = ?";
+            "DELETE FROM provider_package WHERE provider_idt_provider = ? AND package = ? AND date_p = CAST(? AS DATE)";
     // Toutes les dates d'un package (y compris les lignes déjà orphelines de ce package)
     private static final String SQL_DEL_LIGNES_PACKAGE =
             "DELETE FROM ligne_kbart WHERE provider_package_idt_provider = ? AND provider_package_package = ?";
@@ -308,7 +314,8 @@ public class EffacerPackage {
                         }
                     }
                 }
-                // Renommage sur place : les identifiants (ID_PROVIDER_PACKAGE) ne changent pas
+                // Renommage sur place : les ID_PROVIDER_PACKAGE ne changent pas, donc les lignes KBART
+                // restent rattachées à leur bouquet (l'ancienne version créait de nouveaux bouquets)
                 int dates = executer(conn,
                         "UPDATE provider_package SET package = ? WHERE provider_idt_provider = ? AND package = ?",
                         nouveau, b.providerId, ancien);
